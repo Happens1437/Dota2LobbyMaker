@@ -24,6 +24,8 @@
     </script>
     
     <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- PeerJS: browser-to-browser connection for online Auction Draft rooms -->
+    <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@400;700;900&family=Inter:wght@400;500;700&display=swap" rel="stylesheet">
     
     <style>
@@ -214,7 +216,10 @@
             activeTab: 'pool',  // pool, match, leaderboard, history, admin, immortaldraft
             isShuffling: false,
             draft: null, // { radiantCap, direCap, radiant: [], dire: [], pool: [], phase, turn }
-            auction: null // Auction Draft game state (persisted separately)
+            auction: null, // Auction Draft game state (persisted separately)
+            auctionPlayMode: 'local', // 'local' = same device, 'online' = PeerJS room
+            auctionJoinCode: '',
+            net: null // online room connection (not persisted)
         };
 
         // Load from LocalStorage
@@ -1240,7 +1245,9 @@
         }
 
         const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-        const getP = id => state.players.find(p => p.id === id) ||
+        // During an auction, use the player snapshot taken at start (the online guest has no copy of the host's roster)
+        const getP = id => (state.auction && state.auction.pdata && state.auction.pdata[id]) ||
+            state.players.find(p => p.id === id) ||
             { id, nickname: '(deleted)', hiddenRating: 0, wins: 0, losses: 0, points: 0, gamesPlayed: 0, streak: 0 };
         const shuffleArr = arr => {
             const a = [...arr];
@@ -1266,20 +1273,28 @@
         }
 
         function persistAuction() {
+            if (netRole() === 'guest') { renderApp(); return; } // guest only mirrors the host's state
             localStorage.setItem('dotaAuctionState', JSON.stringify(state.auction));
             renderApp();
+            netBroadcastState();
         }
 
         function openAuction() {
-            if (!state.auction || state.auction.phase === 'setup') state.auction = auctionDefaultSetup(state.auction);
+            if (netRole() !== 'guest' && (!state.auction || state.auction.phase === 'setup')) state.auction = auctionDefaultSetup(state.auction);
             state.activeTab = 'auction';
             persistAuction();
         }
 
         function auctionReset() {
             const a = state.auction;
-            if (a && a.phase !== 'setup' && a.phase !== 'reveal' && !confirm('Quit this auction? All bids will be lost.')) return;
+            const role = netRole();
+            if (role === 'guest') {
+                if (confirm('Leave this online room?')) netLeave();
+                return;
+            }
+            if (a && a.phase !== 'setup' && a.phase !== 'reveal' && !confirm(role === 'host' ? 'End this auction for both players? All bids will be lost.' : 'Quit this auction? All bids will be lost.')) return;
             state.auction = auctionDefaultSetup(a);
+            if (role === 'host') netSyncGuestName();
             persistAuction();
         }
 
@@ -1287,7 +1302,9 @@
         function auctionSet(field, value) { state.auction[field] = value; persistAuction(); }
         function auctionSetName(i, value) {
             state.auction.names[i] = value;
+            if (i === 0) localStorage.setItem('dotaAuctionMyName', value);
             localStorage.setItem('dotaAuctionState', JSON.stringify(state.auction)); // no re-render while typing
+            netBroadcastState();
         }
         function auctionTogglePool(id) {
             const ids = state.auction.poolIds;
@@ -1309,7 +1326,18 @@
                 showToast(`Need at least ${TEAM_SIZE * 2} players in the pool.`, true);
                 return;
             }
+            if (netRole() === 'host' && !netCaptainConn()) {
+                showToast('Wait for your opponent to join the room.', true);
+                return;
+            }
+            const pdata = {};
+            pool.forEach(id => {
+                const p = state.players.find(x => x.id === id);
+                pdata[id] = { id, nickname: p.nickname, hiddenRating: p.hiddenRating, wins: p.wins, losses: p.losses,
+                    points: p.points, gamesPlayed: p.gamesPlayed, streak: p.streak };
+            });
             state.auction = {
+                pdata,
                 phase: 'starting',
                 setup: { names: [...s.names], budget, mode: s.mode, timer: s.timer, poolIds: [...s.poolIds] },
                 settings: { budget, mode: s.mode, timer: s.timer },
@@ -1462,7 +1490,7 @@
             if (a.phase !== 'freepick') return;
             a.remaining = a.remaining.filter(id => id !== playerId);
             a.pending = { cap: a.freeCap, playerId, price: 0 };
-            auctionLog(`${a.caps[a.freeCap].name} takes ${getP(playerId).nickname} (free)`, a.freeCap);
+            auctionLog(`${a.caps[a.freeCap].name} takes ${getP(playerId).nickname} (rolled)`, a.freeCap);
             a.phase = 'position';
             persistAuction();
         }
@@ -1504,11 +1532,14 @@
             clearInterval(auctionTimerInterval);
             auctionTimerInterval = null;
             const a = state.auction;
-            if (!a || state.activeTab !== 'auction' || a.phase !== 'bidding' || !a.settings || !a.settings.timer) {
-                if (a) a.deadline = null;
+            const isGuest = netRole() === 'guest';
+            const opponentAway = netRole() === 'host' && !netCaptainConn(); // pause while the online opponent is gone
+            if (!a || state.activeTab !== 'auction' || a.phase !== 'bidding' || !a.settings || !a.settings.timer || opponentAway) {
+                if (a && !isGuest) a.deadline = null;
                 return;
             }
             const total = a.settings.timer * 1000;
+            if (isGuest && !a.deadline) return; // guest only displays the host's countdown
             if (!a.deadline) a.deadline = Date.now() + total;
             const tick = () => {
                 const left = a.deadline - Date.now();
@@ -1523,7 +1554,7 @@
                 if (left <= 0) {
                     clearInterval(auctionTimerInterval);
                     auctionTimerInterval = null;
-                    auctionTimeout();
+                    if (!isGuest) auctionTimeout();
                 }
             };
             tick();
@@ -1538,8 +1569,9 @@
                         <i data-lucide="gavel" class="w-6 h-6"></i> AUCTION DRAFT
                     </h2>
                     <span class="text-xs text-slate-400 uppercase tracking-widest hidden sm:block">${sub}</span>
-                    <button onclick="auctionReset()" class="text-slate-400 hover:text-white px-3 py-1.5 border border-slate-700 hover:bg-slate-800 transition-colors text-xs rounded font-serif uppercase tracking-wider">Quit</button>
+                    <button onclick="auctionReset()" class="text-slate-400 hover:text-white px-3 py-1.5 border border-slate-700 hover:bg-slate-800 transition-colors text-xs rounded font-serif uppercase tracking-wider">${netRole() === 'guest' ? 'Leave' : 'Quit'}</button>
                 </div>
+                ${netStatusBar()}
             `;
         }
 
@@ -1562,7 +1594,7 @@
             return `
                 <div class="border-2 ${active ? col.border + ' ' + col.glow : col.soft} ${col.bg} rounded-sm p-3 md:p-4 metal-texture transition-all duration-300">
                     <div class="flex items-center justify-between gap-2 mb-1">
-                        <h3 class="font-serif font-black text-base md:text-xl tracking-wider ${col.text} truncate">${esc(c.name)}</h3>
+                        <h3 class="font-serif font-black text-base md:text-xl tracking-wider ${col.text} truncate">${esc(c.name)}${netRole() && netMyCap() === i ? ' <span class="text-[10px] font-sans text-slate-400 tracking-widest">(YOU)</span>' : ''}</h3>
                         ${active ? `<span class="text-[10px] uppercase tracking-widest ${col.text} animate-pulse shrink-0">● Turn</span>` : ''}
                         ${leading && !active ? `<span class="text-[10px] uppercase tracking-widest text-amber-400 shrink-0">▲ Leading</span>` : ''}
                     </div>
@@ -1626,20 +1658,41 @@
                 const on = s.poolIds.includes(p.id);
                 return `<button onclick="auctionTogglePool('${p.id}')" class="px-3 py-2 rounded-sm border-2 text-sm font-bold tracking-wide transition-all ${on ? 'border-amber-500/70 bg-amber-900/20 text-white' : 'border-slate-800 bg-slate-900/60 text-slate-600 line-through'}">${esc(p.nickname)}</button>`;
             }).join('');
-            const capInput = i => `
+            const isHost = netRole() === 'host';
+            const guestConn = isHost ? netCaptainConn() : null;
+            const capInput = i => (isHost && i === 1) ? `
+                <div class="border-2 ${guestConn ? AUC[1].border : AUC[1].soft} ${AUC[1].bg} rounded-sm p-4 metal-texture">
+                    <label class="block text-xs ${AUC[1].text} mb-2 uppercase tracking-widest font-serif font-bold">Opponent · ${AUC[1].side}</label>
+                    <div class="px-4 py-3 text-lg font-bold tracking-wide ${guestConn ? 'text-white' : 'text-slate-500 animate-pulse'}">
+                        ${guestConn ? '🟢 ' + esc(guestConn.name) : 'Waiting for someone to join…'}
+                    </div>
+                </div>` : `
                 <div class="border-2 ${AUC[i].soft} ${AUC[i].bg} rounded-sm p-4 metal-texture">
-                    <label class="block text-xs ${AUC[i].text} mb-2 uppercase tracking-widest font-serif font-bold">Captain ${i + 1} · ${AUC[i].side}</label>
-                    <input value="${esc(s.names[i])}" oninput="auctionSetName(${i}, this.value)" maxlength="20" placeholder="Captain ${i + 1}"
+                    <label class="block text-xs ${AUC[i].text} mb-2 uppercase tracking-widest font-serif font-bold">${isHost ? 'You' : 'Captain ' + (i + 1)} · ${AUC[i].side}</label>
+                    <input value="${esc(s.names[i])}" oninput="auctionSetName(${i}, this.value)" maxlength="20" placeholder="${isHost ? 'Your name' : 'Captain ' + (i + 1)}"
                         class="w-full bg-black/50 border border-slate-700 rounded-sm px-4 py-3 text-white text-lg focus:outline-none focus:border-amber-500 font-bold tracking-wide" />
                 </div>`;
-
-            return `
-                <div class="${auctionFade()} pb-20 w-full max-w-4xl mx-auto">
-                    <div class="text-center mb-8">
+            const playMode = isHost ? 'online' : state.auctionPlayMode;
+            const modeBtn = (m, icon, label) => `
+                <button onclick="state.auctionPlayMode='${m}'; renderApp()" class="flex-1 flex items-center justify-center gap-2 px-3 py-3 rounded-sm border-2 font-bold tracking-wide transition-colors ${playMode === m ? 'bg-amber-600 border-amber-400 text-white' : 'bg-black/40 border-slate-700 text-slate-400 hover:border-slate-500'}">
+                    <i data-lucide="${icon}" class="w-5 h-5"></i> ${label}
+                </button>`;
+            const header = `
+                    <div class="text-center mb-6">
                         <i data-lucide="gavel" class="w-14 h-14 text-amber-500 mx-auto mb-3 drop-shadow-[0_0_12px_rgba(251,191,36,0.6)]"></i>
                         <h2 class="text-3xl md:text-5xl font-serif font-black text-amber-500 tracking-[0.2em] drop-shadow-[0_0_10px_rgba(251,191,36,0.4)]">AUCTION DRAFT</h2>
                         <p class="text-slate-400 mt-3 font-serif tracking-widest uppercase text-xs md:text-sm">Two captains · play money · build the best 5-stack</p>
                     </div>
+                    ${isHost ? '' : `<div class="flex gap-2 mb-6 max-w-xl mx-auto">${modeBtn('local', 'smartphone', 'Same device')}${modeBtn('online', 'globe', 'Online · 2 devices')}</div>`}`;
+
+            if (playMode === 'online' && !isHost) {
+                return `<div class="${auctionFade()} pb-20 w-full max-w-4xl mx-auto">${header}${renderNetConnectCard()}</div>`;
+            }
+
+            return `
+                <div class="${auctionFade()} pb-20 w-full max-w-4xl mx-auto">
+                    ${header}
+                    ${isHost ? renderNetRoomCard() : ''}
 
                     <div class="grid md:grid-cols-2 gap-4 mb-4">${capInput(0)}${capInput(1)}</div>
 
@@ -1666,6 +1719,7 @@
                         <p>• Each captain gets <b class="text-amber-400">$${s.budget}</b> of play money and must buy exactly <b>5 players</b> — one per position.</p>
                         <p>• Players go up one at a time. Take turns raising the bid; <b>pass</b> and the other captain wins at the current price.</p>
                         <p>• You must keep at least $1 for every empty slot, so don't blow it all on one carry.</p>
+                        <p>• Pass on too much and once the other stack is full, your empty slots get <b>random leftovers</b>.</p>
                         <p>• Hidden MMR stays secret until the end. Then we <b class="text-fuchsia-400">reveal</b> — highest total stack wins.</p>
                     </div>
 
@@ -1681,7 +1735,7 @@
                     </div>
 
                     <div class="flex justify-center">
-                        <button onclick="startAuction()" ${poolCount < 10 ? 'disabled' : ''}
+                        <button onclick="startAuction()" ${poolCount < 10 || (isHost && !guestConn) ? 'disabled' : ''}
                             class="px-10 py-4 bg-gradient-to-b from-amber-600 to-amber-800 hover:from-amber-500 hover:to-amber-700 disabled:opacity-50 disabled:cursor-not-allowed border-2 border-amber-400 rounded-sm font-serif font-bold text-xl text-white shadow-[0_0_25px_rgba(251,191,36,0.4)] transition-transform hover:scale-105 active:scale-95 uppercase tracking-widest flex items-center gap-3">
                             <i data-lucide="gavel" class="w-6 h-6"></i> Start Auction
                         </button>
@@ -1699,7 +1753,7 @@
             const steps = a.settings.budget >= 50 ? [1, 5, 10] : [1, 2, 5];
             const incBtns = steps.map(n => {
                 const v = L.bid + n, ok = v <= max;
-                return `<button ${ok ? '' : 'disabled'} onclick="auctionBid(${v})" class="flex-1 py-3 rounded-sm border-2 ${col.btn} text-white font-black text-lg font-mono transition-transform active:scale-95 disabled:opacity-30 disabled:cursor-not-allowed">+$${n}</button>`;
+                return `<button ${ok ? '' : 'disabled'} onclick="act('bid', ${v})" class="flex-1 py-3 rounded-sm border-2 ${col.btn} text-white font-black text-lg font-mono transition-transform active:scale-95 disabled:opacity-30 disabled:cursor-not-allowed">+$${n}</button>`;
             }).join('');
             const leaderName = L.leader !== null ? a.caps[L.leader].name : null;
             const passLabel = L.leader !== null ? `Pass · ${esc(leaderName)} wins` : (L.passes === 1 ? 'Pass · nobody buys' : 'Pass');
@@ -1725,29 +1779,32 @@
                         <p id="auction-timer-text" class="text-xs text-slate-400 mt-1 font-mono uppercase tracking-widest">${a.settings.timer}s</p>
                     </div>` : ''}
 
+                    ${!netCanAct(me) ? auctionWaiting(me, 'bid') : `
                     <div class="border-t border-slate-800 pt-4">
-                        <p class="font-serif font-black uppercase tracking-widest mb-3 ${col.text}">${esc(c.name)}'s turn <span class="text-slate-500 font-sans text-xs normal-case tracking-normal">· max $${max}</span></p>
+                        <p class="font-serif font-black uppercase tracking-widest mb-3 ${col.text}">${netRole() ? 'Your turn' : esc(c.name) + "'s turn"} <span class="text-slate-500 font-sans text-xs normal-case tracking-normal">· max $${max}</span></p>
                         <div class="flex gap-2 mb-2">${incBtns}</div>
                         <div class="flex gap-2 mb-2">
                             <input id="auction-custom" type="number" min="${minNext}" max="${max}" value="${minNext}"
-                                onkeydown="if(event.key==='Enter') auctionBid(this.value)"
+                                onkeydown="if(event.key==='Enter') act('bid', this.value)"
                                 class="w-24 bg-black/50 border border-slate-700 rounded-sm px-2 py-2 text-white font-mono text-center text-lg focus:outline-none focus:border-amber-500" />
-                            <button onclick="auctionBid(document.getElementById('auction-custom').value)" class="flex-1 py-2 rounded-sm border-2 ${col.btn} text-white font-bold uppercase tracking-wider">Bid</button>
-                            ${max > minNext ? `<button onclick="auctionBid(${max})" class="px-3 py-2 rounded-sm border-2 border-fuchsia-600 bg-fuchsia-900/60 hover:bg-fuchsia-800 text-white font-bold text-sm uppercase">All-in $${max}</button>` : ''}
+                            <button onclick="act('bid', document.getElementById('auction-custom').value)" class="flex-1 py-2 rounded-sm border-2 ${col.btn} text-white font-bold uppercase tracking-wider">Bid</button>
+                            ${max > minNext ? `<button onclick="act('bid', ${max})" class="px-3 py-2 rounded-sm border-2 border-fuchsia-600 bg-fuchsia-900/60 hover:bg-fuchsia-800 text-white font-bold text-sm uppercase">All-in $${max}</button>` : ''}
                         </div>
-                        <button onclick="auctionPass()" ${canPass ? '' : 'disabled'} class="w-full py-3 rounded-sm border-2 border-slate-600 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed">${passLabel}</button>
+                        <button onclick="act('pass')" ${canPass ? '' : 'disabled'} class="w-full py-3 rounded-sm border-2 border-slate-600 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed">${passLabel}</button>
                         ${canPass ? '' : `<p class="text-xs text-amber-500 mt-2">Not enough players left to skip — someone has to buy. Bid at least $1.</p>`}
-                    </div>
+                    </div>`}
                 </div>`;
             return auctionHeader(`Lot #${a.lotNo}`) + auctionGameLayout(center);
         }
 
         function renderAuctionPickGrid(title, subtitle, capIdx, onPick) {
             const a = state.auction, col = AUC[capIdx];
+            const mine = netCanAct(capIdx);
+            const roll = onPick === 'freepick'; // leftovers are rolled at random, not chosen
             const cards = a.remaining.map(id => {
                 const p = getP(id);
                 const wr = p.gamesPlayed ? Math.round((p.wins / p.gamesPlayed) * 100) : 0;
-                return `<button onclick="${onPick}('${id}')" class="bg-slate-800/80 border-2 border-slate-600 hover:border-amber-400 hover:bg-slate-700 p-3 rounded-sm transition-all text-left hover:scale-[1.03]">
+                return `<button ${mine && !roll ? '' : 'disabled'} onclick="act('${onPick}', '${id}')" class="bg-slate-800/80 border-2 border-slate-600 hover:border-amber-400 hover:bg-slate-700 p-3 rounded-sm transition-all text-left hover:scale-[1.03] ${roll ? 'disabled:opacity-80' : 'disabled:opacity-50'} disabled:pointer-events-none">
                     <p class="font-bold text-white truncate">${esc(p.nickname)}</p>
                     <p class="text-[11px] text-slate-400">${p.wins}-${p.losses} · ${wr}% · ${p.points} pts</p>
                 </button>`;
@@ -1755,7 +1812,13 @@
             const center = `
                 <div class="border-2 ${col.border} bg-slate-900/90 rounded-sm p-4 md:p-6 metal-texture ${col.glow}">
                     <h2 class="text-2xl md:text-3xl font-serif font-black text-center tracking-wider ${col.text}">${title}</h2>
-                    <p class="text-center text-slate-400 text-sm mt-2 mb-5">${subtitle}</p>
+                    <p class="text-center text-slate-400 text-sm mt-2 mb-5">${mine ? subtitle : `Waiting for ${esc(a.caps[capIdx].name)} to ${roll ? 'roll' : 'choose'}…`}</p>
+                    ${roll && mine ? `
+                    <div class="flex justify-center mb-5">
+                        <button onclick="act('freepick')" class="flex items-center gap-3 px-8 py-4 bg-gradient-to-b from-amber-600 to-amber-800 hover:from-amber-500 border-2 border-amber-400 rounded-sm font-serif font-bold text-xl text-white uppercase tracking-widest shadow-[0_0_25px_rgba(251,191,36,0.4)] transition-transform active:scale-95">
+                            <i data-lucide="dices" class="w-7 h-7"></i> Roll
+                        </button>
+                    </div>` : ''}
                     <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">${cards}</div>
                 </div>`;
             return auctionHeader(`${a.remaining.length} players left`) + auctionGameLayout(center);
@@ -1765,16 +1828,17 @@
             const a = state.auction, pd = a.pending, p = getP(pd.playerId), col = AUC[pd.cap];
             const open = auctionOpenPositions(pd.cap);
             const btns = open.map(P => `
-                <button onclick="auctionChoosePosition(${P.pos})" class="py-3 px-2 rounded-sm border-2 ${col.btn} text-white font-bold transition-transform active:scale-95">
+                <button onclick="act('position', ${P.pos})" class="py-3 px-2 rounded-sm border-2 ${col.btn} text-white font-bold transition-transform active:scale-95">
                     <span class="block text-xs font-mono opacity-70">POS ${P.pos}</span>${P.name}
                 </button>`).join('');
             const center = `
                 <div class="border-2 ${col.border} bg-slate-900/90 rounded-sm p-4 md:p-6 metal-texture text-center ${col.glow}">
-                    <div class="sold-stamp border-4 border-amber-400 text-amber-400 font-serif font-black text-4xl md:text-5xl px-6 py-1 rounded-sm tracking-[0.2em] mb-4">${pd.price > 0 ? 'SOLD!' : 'PICKED'}</div>
+                    <div class="sold-stamp border-4 border-amber-400 text-amber-400 font-serif font-black text-4xl md:text-5xl px-6 py-1 rounded-sm tracking-[0.2em] mb-4">${pd.price > 0 ? 'SOLD!' : 'ROLLED'}</div>
                     <h2 class="text-4xl font-serif font-black text-white tracking-wider break-words">${esc(p.nickname)}</h2>
-                    <p class="mt-2 text-lg">to <b class="${col.text}">${esc(a.caps[pd.cap].name)}</b> ${pd.price > 0 ? `for <b class="text-amber-400 font-mono">$${pd.price}</b>` : '<span class="text-slate-400">(free pick)</span>'}</p>
-                    <p class="mt-6 mb-3 text-xs uppercase tracking-widest text-slate-400">${esc(a.caps[pd.cap].name)}, what position do they play?</p>
-                    <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">${btns}</div>
+                    <p class="mt-2 text-lg">to <b class="${col.text}">${esc(a.caps[pd.cap].name)}</b> ${pd.price > 0 ? `for <b class="text-amber-400 font-mono">$${pd.price}</b>` : '<span class="text-slate-400">(rolled for free)</span>'}</p>
+                    ${netCanAct(pd.cap) ? `
+                    <p class="mt-6 mb-3 text-xs uppercase tracking-widest text-slate-400">${netRole() ? 'Your pick' : esc(a.caps[pd.cap].name)} — what position do they play?</p>
+                    <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">${btns}</div>` : `<div class="mt-6">${auctionWaiting(pd.cap, 'choose a position')}</div>`}
                 </div>`;
             return auctionHeader('Sold') + auctionGameLayout(center);
         }
@@ -1822,7 +1886,7 @@
                         </div>
                         <div class="space-y-1.5">${rows}</div>
                         <p class="text-[11px] text-slate-500 mt-3">Spent $${a.settings.budget - c.budget} · $${c.budget} left over</p>
-                        ${done ? `<button onclick="auctionVote(${i})" class="mt-3 w-full py-2 rounded-sm border-2 ${col.btn} text-white font-bold uppercase tracking-wider text-sm">👍 Vote · ${a.votes[i]}</button>` : ''}
+                        ${done ? `<button onclick="act('vote', ${i})" class="mt-3 w-full py-2 rounded-sm border-2 ${col.btn} text-white font-bold uppercase tracking-wider text-sm">👍 Vote · ${a.votes[i]}</button>` : ''}
                     </div>`;
             }).join('');
 
@@ -1861,14 +1925,16 @@
                         <i data-lucide="swords" class="w-5 h-5"></i> Play this match
                     </button>
                     <button onclick="auctionReset()" class="flex items-center gap-2 px-6 py-3 bg-slate-800 hover:bg-slate-700 border-2 border-slate-600 rounded-sm font-serif font-bold text-white uppercase tracking-widest">
-                        <i data-lucide="rotate-ccw" class="w-5 h-5"></i> New auction
+                        <i data-lucide="${netRole() === 'guest' ? 'log-out' : 'rotate-ccw'}" class="w-5 h-5"></i> ${netRole() === 'guest' ? 'Leave room' : (netRole() === 'host' ? 'Rematch' : 'New auction')}
                     </button>
-                </div>` : `
+                </div>
+                ${netRole() === 'guest' ? `<p class="text-center text-xs text-slate-500 mt-3">The host can start a rematch — stay in the room to play again.</p>` : ''}` :
+                (netRole() && netMyCap() === null) ? `<p class="text-center text-slate-400 my-5 animate-pulse">The captains are revealing…</p>` : `
                 <div class="flex flex-wrap justify-center gap-3 my-5">
-                    <button onclick="auctionRevealNext()" class="flex items-center gap-2 px-8 py-4 bg-gradient-to-b from-fuchsia-600 to-fuchsia-900 hover:from-fuchsia-500 border-2 border-fuchsia-400 rounded-sm font-serif font-bold text-lg text-white uppercase tracking-widest shadow-[0_0_25px_rgba(217,70,239,0.4)] transition-transform active:scale-95">
+                    <button onclick="act('reveal')" class="flex items-center gap-2 px-8 py-4 bg-gradient-to-b from-fuchsia-600 to-fuchsia-900 hover:from-fuchsia-500 border-2 border-fuchsia-400 rounded-sm font-serif font-bold text-lg text-white uppercase tracking-widest shadow-[0_0_25px_rgba(217,70,239,0.4)] transition-transform active:scale-95">
                         <i data-lucide="eye" class="w-6 h-6"></i> Reveal next
                     </button>
-                    <button onclick="auctionRevealNext(true)" class="px-5 py-4 bg-slate-800 hover:bg-slate-700 border-2 border-slate-600 rounded-sm font-serif font-bold text-white uppercase tracking-widest text-sm">Reveal all</button>
+                    <button onclick="act('revealAll')" class="px-5 py-4 bg-slate-800 hover:bg-slate-700 border-2 border-slate-600 rounded-sm font-serif font-bold text-white uppercase tracking-widest text-sm">Reveal all</button>
                 </div>`;
 
             return `
@@ -1887,15 +1953,468 @@
         }
 
         function renderAuction() {
+            if (netRole() === 'guest' && (!state.auction || state.auction.phase === 'setup' || !state.auction.caps)) {
+                return renderNetGuestLobby();
+            }
             if (!state.auction) state.auction = auctionDefaultSetup(null);
             const a = state.auction;
             switch (a.phase) {
                 case 'bidding': return `<div class="${auctionFade()} pb-20 w-full">${renderAuctionBidding()}</div>`;
-                case 'nominate': return `<div class="${auctionFade()} pb-20 w-full">${renderAuctionPickGrid(`${esc(a.caps[a.nominator].name)}, nominate`, 'Pick who goes up for auction next. You open the bidding.', a.nominator, 'auctionNominate')}</div>`;
-                case 'freepick': return `<div class="${auctionFade()} pb-20 w-full">${renderAuctionPickGrid(`${esc(a.caps[a.freeCap].name)}, finish your stack`, "The other captain's stack is full — take your remaining players for free.", a.freeCap, 'auctionFreePick')}</div>`;
+                case 'nominate': return `<div class="${auctionFade()} pb-20 w-full">${renderAuctionPickGrid(`${esc(a.caps[a.nominator].name)}, nominate`, 'Pick who goes up for auction next. You open the bidding.', a.nominator, 'nominate')}</div>`;
+                case 'freepick': return `<div class="${auctionFade()} pb-20 w-full">${renderAuctionPickGrid(`${esc(a.caps[a.freeCap].name)}, finish your stack`, "The other captain's stack is full — roll the dice for your remaining players. No refunds!", a.freeCap, 'freepick')}</div>`;
                 case 'position': return `<div class="${auctionFade()} pb-20 w-full">${renderAuctionPosition()}</div>`;
                 case 'reveal': return renderAuctionReveal();
                 default: return renderAuctionSetup();
+            }
+        }
+
+        // --- STREAMING_CHUNK:Online Auction (PeerJS rooms: host runs the game, guest sends actions) ---
+        const PEER_PREFIX = 'lobbymaker-auction-';
+        const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+        const genRoomCode = () => Array.from({ length: 5 }, () => CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)]).join('');
+        const cleanName = s => String(s || '').trim().slice(0, 20);
+
+        const netRole = () => (state.net ? state.net.role : null);
+        // Captain index this device controls: host = 0, guest = 1 (or null when spectating)
+        const netMyCap = () => (!state.net ? null : state.net.role === 'host' ? 0 : (state.net.myCap ?? null));
+        const netCanAct = cap => !netRole() || netMyCap() === cap;
+        const netCaptainConn = () => (netRole() === 'host' ? state.net.guests.find(g => g.cap === 1 && g.conn.open) || null : null);
+        const netInviteLink = () => `${location.origin}${location.pathname}?room=${state.net ? state.net.code : ''}`;
+
+        // Every game action goes through here so the host can check it's the sender's turn
+        const AUCTION_DISPATCH = {
+            bid: amount => auctionBid(amount),
+            pass: () => auctionPass(),
+            nominate: id => auctionNominate(id),
+            freepick: () => auctionFreePick(state.auction.remaining[Math.floor(Math.random() * state.auction.remaining.length)]),
+            position: pos => auctionChoosePosition(parseInt(pos)),
+            reveal: () => auctionRevealNext(),
+            revealAll: () => auctionRevealNext(true),
+            vote: i => auctionVote(parseInt(i) === 1 ? 1 : 0)
+        };
+
+        function auctionActionAllowed(name, cap, a) {
+            if (cap === 'local') return true;
+            const L = a.lot;
+            switch (name) {
+                case 'bid': case 'pass': return a.phase === 'bidding' && !!L && L.turn === cap;
+                case 'nominate': return a.phase === 'nominate' && a.nominator === cap;
+                case 'freepick': return a.phase === 'freepick' && a.freeCap === cap;
+                case 'position': return a.phase === 'position' && !!a.pending && a.pending.cap === cap;
+                case 'reveal': case 'revealAll': return a.phase === 'reveal' && (cap === 0 || cap === 1);
+                case 'vote': return a.phase === 'reveal';
+                default: return false;
+            }
+        }
+
+        function runAuctionAction(name, cap, args) {
+            const a = state.auction;
+            if (!a || !AUCTION_DISPATCH[name] || !auctionActionAllowed(name, cap, a)) return;
+            if (name === 'bid' && cap === 1) { // remote bid: drop invalid amounts silently instead of toasting on the host's screen
+                const amt = parseInt(args[0]);
+                if (isNaN(amt) || amt <= a.lot.bid || amt > auctionMaxBid(cap)) return;
+            }
+            if (name === 'nominate' && !a.remaining.includes(args[0])) return;
+            if (name === 'position' && !auctionOpenPositions(a.pending.cap).some(P => P.pos === parseInt(args[0]))) return;
+            AUCTION_DISPATCH[name](...args);
+        }
+
+        function act(name, ...args) {
+            const role = netRole();
+            if (role === 'guest') {
+                const n = state.net, a = state.auction;
+                if (!n.conn || !n.conn.open) { showToast('Not connected to the host.', true); return; }
+                if (name === 'bid' && a && a.lot) {
+                    const amt = parseInt(args[0]), max = auctionMaxBid(n.myCap);
+                    if (isNaN(amt) || amt <= a.lot.bid) { showToast(`Bid must be more than $${a.lot.bid}.`, true); return; }
+                    if (amt > max) { showToast(`Max bid is $${max} (keep $1 per empty slot).`, true); return; }
+                }
+                n.conn.send({ t: 'act', name, args });
+                return;
+            }
+            runAuctionAction(name, role === 'host' ? 0 : 'local', args);
+        }
+
+        function netBroadcastState() {
+            const n = state.net;
+            if (!n || n.role !== 'host' || !n.guests.length) return;
+            const a = state.auction;
+            const msg = { t: 'state', auction: a, timerLeft: a && a.deadline ? a.deadline - Date.now() : null };
+            n.guests.forEach(g => { if (g.conn.open) g.conn.send(msg); });
+        }
+
+        function netSyncGuestName() {
+            if (netRole() !== 'host' || !state.auction || state.auction.phase !== 'setup') return;
+            const g = netCaptainConn();
+            state.auction.names[1] = g ? g.name : '';
+        }
+
+        function netTeardown() {
+            const n = state.net;
+            if (n) {
+                clearTimeout(n.retryTimer);
+                n.closed = true;
+                if (n.peer && !n.peer.destroyed) { const p = n.peer; setTimeout(() => p.destroy(), 300); }
+            }
+            state.net = null;
+            localStorage.removeItem('dotaAuctionNet');
+            if (location.search.includes('room=')) history.replaceState(null, '', location.pathname);
+        }
+
+        function loadLocalAuction() {
+            try {
+                const saved = JSON.parse(localStorage.getItem('dotaAuctionState') || 'null');
+                return saved && saved.phase ? saved : auctionDefaultSetup(null);
+            } catch (e) { return auctionDefaultSetup(null); }
+        }
+
+        // ----- Host -----
+        function netCreateRoom() {
+            if (typeof Peer === 'undefined') { showToast('Online mode could not load. Check your internet and refresh.', true); return; }
+            const name = cleanName(document.getElementById('net-host-name').value) || 'Host';
+            localStorage.setItem('dotaAuctionMyName', name);
+            let a = state.auction;
+            if (a && a.phase !== 'setup') {
+                if (!confirm('Discard the current same-device auction and open an online room?')) return;
+            }
+            if (!a || a.phase !== 'setup') a = auctionDefaultSetup(a);
+            a.names = [name, ''];
+            state.auction = a;
+            localStorage.setItem('dotaAuctionState', JSON.stringify(a));
+            netOpenHost(genRoomCode(), 0, false);
+        }
+
+        function netOpenHost(code, attempt, resuming) {
+            const peer = new Peer(PEER_PREFIX + code, { debug: 0 });
+            const n = { role: 'host', code, peer, guests: [], status: 'opening', error: '' };
+            state.net = n;
+            localStorage.setItem('dotaAuctionNet', JSON.stringify({ role: 'host', code }));
+            peer.on('open', () => { if (state.net !== n) return; n.status = 'open'; n.error = ''; renderApp(); });
+            peer.on('connection', conn => netHostAccept(n, conn));
+            peer.on('disconnected', () => { if (state.net === n && !peer.destroyed) setTimeout(() => !peer.destroyed && peer.reconnect(), 1500); });
+            peer.on('error', err => {
+                if (state.net !== n) return;
+                if (err.type === 'unavailable-id') {
+                    peer.destroy();
+                    // After a refresh the server can hold our old room id for a few seconds: keep trying the same code
+                    if (resuming && attempt < 10) setTimeout(() => { if (state.net === n) netOpenHost(code, attempt + 1, true); }, 2500);
+                    else if (!resuming && attempt < 5) netOpenHost(genRoomCode(), attempt + 1, false);
+                    else { n.status = 'error'; n.error = 'Could not open the room. Close it and try again.'; renderApp(); }
+                    return;
+                }
+                if (['network', 'server-error', 'socket-error', 'socket-closed', 'browser-incompatible'].includes(err.type)) {
+                    n.status = 'error';
+                    n.error = err.type === 'browser-incompatible' ? 'This browser does not support online play.' : 'Connection problem — retrying…';
+                    renderApp();
+                }
+            });
+            renderApp();
+        }
+
+        function netHostAccept(n, conn) {
+            const g = { conn, name: 'Guest', cap: null, joined: false };
+            conn.on('data', msg => { if (state.net === n) netHostMessage(n, g, msg); });
+            conn.on('close', () => netHostDrop(n, g));
+            conn.on('error', () => netHostDrop(n, g));
+        }
+
+        function netHostMessage(n, g, msg) {
+            if (!msg || typeof msg !== 'object') return;
+            if (msg.t === 'hello' && !g.joined) {
+                g.joined = true;
+                g.name = cleanName(msg.name) || 'Guest';
+                g.cap = netCaptainConn() ? null : 1; // first free seat is the opponent, everyone else spectates
+                n.guests.push(g);
+                const a = state.auction;
+                if (g.cap === 1 && a && a.phase === 'setup') a.names[1] = g.name;
+                g.conn.send({ t: 'welcome', cap: g.cap, code: n.code });
+                showToast(g.cap === 1 ? `${esc(g.name)} joined as your opponent` : `${esc(g.name)} is watching`);
+                persistAuction();
+            } else if (msg.t === 'act' && g.joined) {
+                runAuctionAction(String(msg.name), g.cap, Array.isArray(msg.args) ? msg.args : []);
+            }
+        }
+
+        function netHostDrop(n, g) {
+            const idx = n.guests.indexOf(g);
+            if (idx === -1 || state.net !== n) return;
+            n.guests.splice(idx, 1);
+            if (g.cap === 1) {
+                showToast(`${esc(g.name)} disconnected`, true);
+                netSyncGuestName();
+            }
+            persistAuction();
+        }
+
+        function netCloseRoom() {
+            const n = state.net;
+            if (!n || n.role !== 'host') return;
+            const a = state.auction;
+            if (a && a.phase !== 'setup' && !confirm('Close the room? The game ends for everyone.')) return;
+            n.guests.forEach(g => { if (g.conn.open) g.conn.send({ t: 'closed' }); });
+            netTeardown();
+            state.auction = auctionDefaultSetup(a);
+            state.auction.names[1] = '';
+            state.auctionPlayMode = 'online';
+            persistAuction();
+        }
+
+        async function netShareInvite() {
+            const url = netInviteLink();
+            if (navigator.share) {
+                try { await navigator.share({ title: 'Dota Auction Draft', text: `Join my Dota auction draft — room ${state.net.code}`, url }); return; }
+                catch (e) { if (e && e.name === 'AbortError') return; }
+            }
+            netCopyInvite();
+        }
+        function netCopyInvite() {
+            navigator.clipboard.writeText(netInviteLink())
+                .then(() => showToast('Invite link copied!'))
+                .catch(() => showToast('Copy failed — select the link and copy it manually.', true));
+        }
+
+        // ----- Guest -----
+        function netJoinRoom() {
+            if (typeof Peer === 'undefined') { showToast('Online mode could not load. Check your internet and refresh.', true); return; }
+            const name = cleanName(document.getElementById('net-join-name').value);
+            const code = (document.getElementById('net-join-code').value || '').trim().toUpperCase();
+            if (!name) { showToast('Enter your name.', true); return; }
+            if (code.length !== 5) { showToast('Room codes are 5 characters.', true); return; }
+            localStorage.setItem('dotaAuctionMyName', name);
+            netOpenGuest(code, name);
+        }
+
+        function netOpenGuest(code, name) {
+            netTeardown();
+            const peer = new Peer({ debug: 0 });
+            const n = { role: 'guest', code, name, peer, conn: null, myCap: null, status: 'connecting', error: '', retries: 0, everConnected: false, retryTimer: null };
+            state.net = n;
+            state.auction = null; // mirror of the host's game from now on
+            state.activeTab = 'auction';
+            localStorage.setItem('dotaAuctionNet', JSON.stringify({ role: 'guest', code, name }));
+            peer.on('open', () => { if (state.net === n) netGuestConnect(n); });
+            peer.on('disconnected', () => { if (state.net === n && !peer.destroyed) setTimeout(() => !peer.destroyed && peer.reconnect(), 1500); });
+            peer.on('error', err => {
+                if (state.net !== n) return;
+                if (err.type === 'peer-unavailable' && !n.everConnected) {
+                    n.status = 'error';
+                    n.error = `Room ${code} not found. Check the code — the host must keep the page open.`;
+                    renderApp();
+                    return;
+                }
+                if (err.type === 'browser-incompatible') { n.status = 'error'; n.error = 'This browser does not support online play.'; renderApp(); return; }
+                netGuestRetry(n);
+            });
+            renderApp();
+        }
+
+        function netGuestConnect(n) {
+            const conn = n.peer.connect(PEER_PREFIX + n.code, { reliable: true, serialization: 'json' });
+            n.conn = conn;
+            conn.on('open', () => {
+                if (state.net !== n || n.conn !== conn) return;
+                n.status = 'open'; n.error = ''; n.everConnected = true; n.retries = 0;
+                conn.send({ t: 'hello', name: n.name });
+                renderApp();
+            });
+            conn.on('data', msg => { if (state.net === n && n.conn === conn) netGuestMessage(n, msg); });
+            const lost = () => {
+                if (state.net !== n || n.conn !== conn || n.closed) return;
+                n.conn = null;
+                netGuestRetry(n);
+            };
+            conn.on('close', lost);
+            conn.on('error', lost);
+        }
+
+        function netGuestRetry(n) {
+            if (n.retryTimer || n.closed) return;
+            if (n.retries >= 40) { n.status = 'error'; n.error = 'Lost connection to the host.'; renderApp(); return; }
+            n.status = n.everConnected ? 'reconnecting' : 'connecting';
+            n.retries++;
+            renderApp();
+            n.retryTimer = setTimeout(() => {
+                n.retryTimer = null;
+                if (state.net !== n || n.closed || (n.conn && n.conn.open)) return;
+                if (n.peer.disconnected && !n.peer.destroyed) n.peer.reconnect();
+                netGuestConnect(n);
+            }, 2500);
+        }
+
+        function netGuestRejoin() {
+            const n = state.net;
+            if (!n) return;
+            netOpenGuest(n.code, n.name);
+        }
+
+        function netGuestMessage(n, msg) {
+            if (!msg || typeof msg !== 'object') return;
+            if (msg.t === 'welcome') {
+                n.myCap = msg.cap === 1 ? 1 : null;
+                renderApp();
+            } else if (msg.t === 'state') {
+                const prevPhase = state.auction ? state.auction.phase : null;
+                state.auction = msg.auction;
+                if (state.auction) state.auction.deadline = msg.timerLeft != null ? Date.now() + msg.timerLeft : null;
+                if (state.auction && state.auction.phase !== prevPhase && state.auction.phase !== 'setup') state.activeTab = 'auction';
+                renderApp();
+            } else if (msg.t === 'closed') {
+                showToast('The host closed the room.', true);
+                netLeave();
+            }
+        }
+
+        function netLeave() {
+            const n = state.net;
+            if (n && n.conn && n.conn.open) n.conn.close();
+            netTeardown();
+            state.auction = loadLocalAuction();
+            state.auctionPlayMode = 'online';
+            renderApp();
+        }
+
+        // ----- Online UI pieces -----
+        function auctionWaiting(cap, verb) {
+            const spectating = netRole() && netMyCap() === null;
+            return `
+                <div class="border-t border-slate-800 pt-6 pb-2 text-center">
+                    <p class="${AUC[cap].text} font-serif font-black uppercase tracking-widest animate-pulse">Waiting for ${esc(state.auction.caps[cap].name)} to ${verb}…</p>
+                    ${spectating ? '<p class="text-xs text-slate-500 mt-2">You are spectating.</p>' : ''}
+                </div>`;
+        }
+
+        function netStatusBar() {
+            const n = state.net;
+            if (!n) return '';
+            let text, cls = 'border-sky-800/60 text-sky-300';
+            if (n.role === 'host') {
+                const g = netCaptainConn();
+                const watchers = n.guests.filter(x => x.cap !== 1).length;
+                text = g ? `Room ${n.code} · ${esc(g.name)} connected` : `Room ${n.code} · opponent disconnected — the game is paused until they rejoin with the link`;
+                if (!g) cls = 'border-amber-700/60 text-amber-300';
+                if (watchers) text += ` · 👀 ${watchers} watching`;
+            } else {
+                if (n.status === 'open') text = `Room ${n.code} · connected${n.myCap === null ? ' · 👀 spectating' : ''}`;
+                else if (n.status === 'error') { text = esc(n.error); cls = 'border-red-800/60 text-red-300'; }
+                else { text = `Room ${n.code} · reconnecting to host…`; cls = 'border-amber-700/60 text-amber-300 animate-pulse'; }
+            }
+            return `<div class="-mt-3 mb-4 px-3 py-2 rounded-sm border bg-black/40 text-xs flex items-center gap-2 ${cls}"><i data-lucide="globe" class="w-4 h-4 shrink-0"></i><span>${text}</span>
+                ${n.role === 'guest' && n.status === 'error' ? `<button onclick="netGuestRejoin()" class="ml-auto underline">Retry</button>` : ''}</div>`;
+        }
+
+        function renderNetConnectCard() {
+            const savedName = esc(localStorage.getItem('dotaAuctionMyName') || '');
+            const joinCode = esc(state.auctionJoinCode || '');
+            const input = (id, ph, val, extra = '') => `<input id="${id}" value="${val}" placeholder="${ph}" ${extra}
+                class="w-full bg-black/50 border border-slate-700 rounded-sm px-4 py-3 text-white text-lg focus:outline-none focus:border-amber-500 font-bold tracking-wide mb-3" />`;
+            const create = `
+                <div class="border-2 border-emerald-900/60 bg-emerald-950/20 rounded-sm p-5 metal-texture">
+                    <h3 class="font-serif font-black text-emerald-400 tracking-widest uppercase mb-1 flex items-center gap-2"><i data-lucide="plus-circle" class="w-5 h-5"></i> Create room</h3>
+                    <p class="text-xs text-slate-400 mb-4">You set the rules and send the invite. You play Radiant.</p>
+                    ${input('net-host-name', 'Your name', savedName, 'maxlength="20" onkeydown="if(event.key===\'Enter\') netCreateRoom()"')}
+                    <button onclick="netCreateRoom()" class="w-full py-3 rounded-sm border-2 bg-emerald-800 hover:bg-emerald-700 border-emerald-500 text-white font-bold uppercase tracking-wider">Create room</button>
+                </div>`;
+            const join = `
+                <div class="border-2 ${joinCode ? 'border-red-500 shadow-[0_0_25px_rgba(239,68,68,0.3)]' : 'border-red-900/60'} bg-red-950/20 rounded-sm p-5 metal-texture">
+                    <h3 class="font-serif font-black text-red-400 tracking-widest uppercase mb-1 flex items-center gap-2"><i data-lucide="log-in" class="w-5 h-5"></i> Join room</h3>
+                    <p class="text-xs text-slate-400 mb-4">${joinCode ? "You've been invited! Enter your name." : 'Got a code from a friend? You play Dire.'}</p>
+                    ${input('net-join-name', 'Your name', savedName, 'maxlength="20" onkeydown="if(event.key===\'Enter\') netJoinRoom()"')}
+                    ${input('net-join-code', 'ROOM CODE', joinCode, 'maxlength="5" autocapitalize="characters" style="text-transform:uppercase;letter-spacing:0.3em" onkeydown="if(event.key===\'Enter\') netJoinRoom()"')}
+                    <button onclick="netJoinRoom()" class="w-full py-3 rounded-sm border-2 bg-red-800 hover:bg-red-700 border-red-500 text-white font-bold uppercase tracking-wider">Join room</button>
+                </div>`;
+            return `
+                <div class="grid md:grid-cols-2 gap-4 mb-4">${joinCode ? join + create : create + join}</div>
+                <div class="bg-black/40 border border-sky-900/40 rounded-sm p-4 text-sm text-slate-300 space-y-1">
+                    <p class="font-serif font-bold text-sky-400 uppercase tracking-widest text-xs mb-2">How online works</p>
+                    <p>• One captain creates a room and sends the invite link (or the 5-letter code) to the other.</p>
+                    <p>• Each captain bids from their own phone or PC — you only see the buttons on your turn.</p>
+                    <p>• Anyone else who opens the link can watch live and vote at the end.</p>
+                    <p>• The room lives in the creator's browser, so the creator has to keep the page open.</p>
+                </div>`;
+        }
+
+        function renderNetRoomCard() {
+            const n = state.net;
+            const watchers = n.guests.filter(g => g.cap !== 1).length;
+            const statusTxt = n.status === 'open' ? '<span class="text-emerald-400">● Room is open</span>'
+                : n.status === 'error' ? `<span class="text-red-400">${esc(n.error)}</span>`
+                : '<span class="text-amber-400 animate-pulse">Opening room…</span>';
+            return `
+                <div class="border-2 border-sky-600/60 bg-sky-950/20 rounded-sm p-4 mb-4 metal-texture flex flex-col md:flex-row md:items-center gap-4">
+                    <div class="text-center md:text-left shrink-0">
+                        <p class="text-xs uppercase tracking-widest text-sky-400">Room code</p>
+                        <p class="text-4xl font-mono font-black tracking-[0.3em] text-white">${n.code}</p>
+                        <p class="text-xs mt-1">${statusTxt}</p>
+                    </div>
+                    <div class="flex-1 min-w-0">
+                        <input readonly value="${esc(netInviteLink())}" onclick="this.select()" class="w-full bg-black/50 border border-slate-700 rounded-sm px-3 py-2 text-xs text-slate-300 font-mono focus:outline-none" />
+                        <div class="flex flex-wrap gap-2 mt-2">
+                            <button onclick="netShareInvite()" class="flex-1 flex items-center justify-center gap-2 py-2 px-3 rounded-sm border-2 bg-sky-800 hover:bg-sky-700 border-sky-500 text-white font-bold text-sm uppercase tracking-wider"><i data-lucide="share-2" class="w-4 h-4"></i> Send invite</button>
+                            <button onclick="netCopyInvite()" class="flex items-center justify-center gap-2 py-2 px-3 rounded-sm border-2 bg-slate-800 hover:bg-slate-700 border-slate-600 text-white font-bold text-sm uppercase tracking-wider"><i data-lucide="copy" class="w-4 h-4"></i> Copy</button>
+                            <button onclick="netCloseRoom()" class="py-2 px-3 rounded-sm border-2 border-slate-700 text-slate-400 hover:text-white hover:bg-slate-800 font-bold text-sm uppercase tracking-wider">Close room</button>
+                        </div>
+                        ${watchers ? `<p class="text-xs text-slate-400 mt-2">👀 ${watchers} watching</p>` : ''}
+                    </div>
+                </div>`;
+        }
+
+        function renderNetGuestLobby() {
+            const n = state.net, a = state.auction;
+            let body;
+            if (n.status === 'error') {
+                body = `
+                    <p class="text-red-400 font-bold mb-6">${esc(n.error)}</p>
+                    <div class="flex justify-center gap-3">
+                        <button onclick="netGuestRejoin()" class="px-6 py-3 rounded-sm border-2 bg-sky-800 hover:bg-sky-700 border-sky-500 text-white font-bold uppercase tracking-wider">Try again</button>
+                        <button onclick="netLeave()" class="px-6 py-3 rounded-sm border-2 border-slate-600 bg-slate-800 hover:bg-slate-700 text-white font-bold uppercase tracking-wider">Back</button>
+                    </div>`;
+            } else if (n.status !== 'open' || !a) {
+                body = `
+                    <i data-lucide="loader-2" class="w-12 h-12 text-sky-400 mx-auto mb-4 animate-spin"></i>
+                    <p class="text-slate-300 font-serif tracking-widest uppercase">${n.status === 'reconnecting' ? 'Reconnecting to host…' : `Joining room ${esc(n.code)}…`}</p>
+                    <button onclick="netLeave()" class="mt-8 text-slate-400 hover:text-white text-sm uppercase tracking-wider border-b border-transparent hover:border-white">Cancel</button>`;
+            } else {
+                const poolCount = (a.poolIds || []).length;
+                const spectator = n.myCap === null;
+                const row = (label, val) => `<div class="bg-black/50 border border-slate-800 rounded-sm p-3"><p class="text-[10px] uppercase tracking-widest text-slate-500">${label}</p><p class="font-bold text-white mt-1">${val}</p></div>`;
+                body = `
+                    <div class="grid grid-cols-2 gap-3 mb-4">
+                        <div class="border-2 border-emerald-900/60 bg-emerald-950/20 rounded-sm p-4"><p class="text-xs uppercase tracking-widest text-emerald-400">Radiant · host</p><p class="text-xl font-serif font-black text-white mt-1 truncate">${esc(a.names[0] || 'Host')}</p></div>
+                        <div class="border-2 border-red-900/60 bg-red-950/20 rounded-sm p-4"><p class="text-xs uppercase tracking-widest text-red-400">Dire${spectator ? '' : ' · you'}</p><p class="text-xl font-serif font-black text-white mt-1 truncate">${esc(a.names[1] || '—')}</p></div>
+                    </div>
+                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-6">
+                        ${row('Budget', '$' + a.budget)}
+                        ${row('Order', a.mode === 'nominate' ? 'Captains nominate' : 'Random')}
+                        ${row('Timer', a.timer ? a.timer + 's' : 'Off')}
+                        ${row('Players', poolCount)}
+                    </div>
+                    <p class="text-sky-300 font-serif tracking-widest uppercase animate-pulse">${spectator ? "Room is full — you're watching. You can vote at the end." : `Waiting for ${esc(a.names[0] || 'the host')} to start…`}</p>
+                    <button onclick="netLeave()" class="mt-8 text-slate-400 hover:text-white text-sm uppercase tracking-wider border-b border-transparent hover:border-white">Leave room</button>`;
+            }
+            return `
+                <div class="pb-20 w-full max-w-2xl mx-auto text-center fade-in">
+                    <i data-lucide="gavel" class="w-12 h-12 text-amber-500 mx-auto mb-3"></i>
+                    <h2 class="text-3xl md:text-4xl font-serif font-black text-amber-500 tracking-[0.2em] mb-2">AUCTION DRAFT</h2>
+                    <p class="text-xs uppercase tracking-widest text-sky-400 mb-8 font-mono">Online room ${esc(n.code)}</p>
+                    ${body}
+                </div>`;
+        }
+
+        function netInitFromUrl() {
+            const room = (new URLSearchParams(location.search).get('room') || '').trim().toUpperCase();
+            let saved = null;
+            try { saved = JSON.parse(localStorage.getItem('dotaAuctionNet') || 'null'); } catch (e) { saved = null; }
+            if (typeof Peer === 'undefined') { if (room) { state.auctionPlayMode = 'online'; state.auctionJoinCode = room; state.activeTab = 'auction'; } return; }
+            if (saved && saved.role === 'host' && (!room || room === saved.code)) {
+                state.auctionPlayMode = 'online';
+                state.activeTab = 'auction';
+                netOpenHost(saved.code, 0, true); // reopen my room after a refresh; guests reconnect on their own
+            } else if (saved && saved.role === 'guest' && (!room || room === saved.code)) {
+                netOpenGuest(saved.code, saved.name);
+            } else if (room) {
+                state.auctionPlayMode = 'online';
+                state.auctionJoinCode = room;
+                state.activeTab = 'auction';
             }
         }
 
@@ -1943,6 +2462,7 @@
         // Initialize App
         window.onload = () => {
             loadState();
+            netInitFromUrl();
             renderApp();
         };
 
