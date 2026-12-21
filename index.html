@@ -182,29 +182,32 @@
             }, 3000);
         };
 
+        // Built-in roster: what every new visitor sees. Bump ROSTER_VERSION after changing it so
+        // browsers that saved the old roster pick up the new one (their match history is kept).
+        const ROSTER_VERSION = 2;
         const defaultPlayers = [
-            {"id":"47d70nz9u","nickname":"Sandro","hiddenRating":90,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
-            {"id":"hf70162fl","nickname":"Zuka","hiddenRating":80,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
-            {"id":"gf5pwgp8t","nickname":"Anri","hiddenRating":75,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
-            {"id":"83ba631hp","nickname":"Vato","hiddenRating":70,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
-            {"id":"6tf0eszrp","nickname":"Dachi","hiddenRating":60,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
-            {"id":"2wmi6s6ns","nickname":"luka","hiddenRating":50,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
-            {"id":"88x52mpjm","nickname":"leko","hiddenRating":35,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
+            {"id":"hf70162fl","nickname":"Zuka","hiddenRating":92,"wins":10,"losses":4,"points":30,"gamesPlayed":14,"streak":-2},
+            {"id":"gof73tuey","nickname":"Iura","hiddenRating":40,"wins":9,"losses":5,"points":27,"gamesPlayed":14,"streak":-2},
+            {"id":"47d70nz9u","nickname":"Sandro","hiddenRating":98,"wins":7,"losses":3,"points":21,"gamesPlayed":10,"streak":2},
+            {"id":"g4iqvo4k6","nickname":"Robi","hiddenRating":41,"wins":7,"losses":6,"points":21,"gamesPlayed":13,"streak":2},
+            {"id":"v4fvfdfen","nickname":"lasha","hiddenRating":35,"wins":6,"losses":2,"points":18,"gamesPlayed":8,"streak":1},
+            {"id":"f70ofukzc","nickname":"Rachvela","hiddenRating":44,"wins":6,"losses":1,"points":18,"gamesPlayed":7,"streak":5},
+            {"id":"6tf0eszrp","nickname":"Dachi","hiddenRating":57,"wins":4,"losses":10,"points":12,"gamesPlayed":14,"streak":2},
+            {"id":"88x52mpjm","nickname":"leko","hiddenRating":35,"wins":4,"losses":4,"points":12,"gamesPlayed":8,"streak":-2},
+            {"id":"jrly3824q","nickname":"Yara","hiddenRating":11,"wins":4,"losses":9,"points":12,"gamesPlayed":13,"streak":2},
+            {"id":"83ba631hp","nickname":"Vato","hiddenRating":70,"wins":3,"losses":5,"points":9,"gamesPlayed":8,"streak":1},
+            {"id":"bwrz4jxj0","nickname":"Dima","hiddenRating":37,"wins":3,"losses":2,"points":9,"gamesPlayed":5,"streak":2},
+            {"id":"gf5pwgp8t","nickname":"Anri","hiddenRating":59,"wins":2,"losses":10,"points":6,"gamesPlayed":12,"streak":-2},
+            {"id":"2wmi6s6ns","nickname":"luka","hiddenRating":44,"wins":2,"losses":5,"points":6,"gamesPlayed":7,"streak":-2},
+            {"id":"hdhg4kdq6","nickname":"Nabela","hiddenRating":72,"wins":2,"losses":1,"points":6,"gamesPlayed":3,"streak":-1},
+            {"id":"ytjinbc1p","nickname":"Beqa","hiddenRating":33,"wins":1,"losses":2,"points":3,"gamesPlayed":3,"streak":-1},
             {"id":"ux9httdji","nickname":"natali","hiddenRating":10,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
-            {"id":"v4fvfdfen","nickname":"lasha","hiddenRating":20,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
-            {"id":"jrly3824q","nickname":"Yara","hiddenRating":20,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
-            {"id":"gof73tuey","nickname":"Iura","hiddenRating":35,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
-            {"id":"bwrz4jxj0","nickname":"Dima","hiddenRating":35,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
-            {"id":"g4iqvo4k6","nickname":"Robi","hiddenRating":30,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
-            {"id":"f70ofukzc","nickname":"Rachvela","hiddenRating":30,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
-            {"id":"ytjinbc1p","nickname":"Beqa","hiddenRating":25,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
             {"id":"xhfeal864","nickname":"Manjgala","hiddenRating":55,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0},
-            {"id":"hdhg4kdq6","nickname":"Nabela","hiddenRating":70,"wins":0,"losses":0,"points":0,"gamesPlayed":0,"streak":0}
+            {"id":"grnbk7x2q","nickname":"greenback","hiddenRating":40,"wins":0,"losses":1,"points":0,"gamesPlayed":1,"streak":-1}
         ];
 
-        const defaultMatches = [
-            {"id":"k8an3u9fx","date":"5/27/2026, 8:16:08 PM","radiant":["JerAx","Ana","Arteezy","N0tail","Ceb"],"dire":["Puppey","Miracle-","Fy","Ame","Fear"],"winner":"radiant","diff":1}
-        ];
+        const defaultMatches = [];
+        const FAKE_MATCH_IDS = ['k8an3u9fx']; // old placeholder match with pro players
 
         // Global State
         let state = {
@@ -228,15 +231,20 @@
             if (saved) {
                 try {
                     const parsed = JSON.parse(saved);
-                    state.players = parsed.players || defaultPlayers;
-                    state.matches = parsed.matches || defaultMatches;
+                    state.players = parsed.players || structuredClone(defaultPlayers);
+                    state.matches = (parsed.matches || defaultMatches).filter(m => !FAKE_MATCH_IDS.includes(m.id));
+                    if ((parsed.rosterVersion || 1) < ROSTER_VERSION) {
+                        // Saved with an older built-in roster: switch to the current one, keep real match history
+                        state.players = structuredClone(defaultPlayers);
+                        localStorage.setItem('dotaLobbyState', JSON.stringify({ players: state.players, matches: state.matches, rosterVersion: ROSTER_VERSION }));
+                    }
                 } catch (e) {
                     console.error("Failed to parse local storage, using defaults.");
-                    state.players = defaultPlayers;
+                    state.players = structuredClone(defaultPlayers);
                     state.matches = defaultMatches;
                 }
             } else {
-                state.players = defaultPlayers;
+                state.players = structuredClone(defaultPlayers);
                 state.matches = defaultMatches;
             }
             try {
@@ -255,7 +263,8 @@
         function saveState() {
             localStorage.setItem('dotaLobbyState', JSON.stringify({
                 players: state.players,
-                matches: state.matches
+                matches: state.matches,
+                rosterVersion: ROSTER_VERSION
             }));
             renderApp(); // Re-render whenever state is saved
         }
